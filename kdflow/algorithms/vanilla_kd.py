@@ -60,7 +60,10 @@ class VanillaKD:
         for s in streams.values():
             torch.cuda.current_stream().wait_stream(s)
 
-        return torch.cat([x for x in logits_list if x is not None], dim=0)
+        # Use the vocabulary prefix shared by all teachers. Keep the width
+        # stable across chunks even when a chunk only visits one teacher.
+        shared_vocab_size = min(head.weight.shape[0] for head in self.teacher_lm_head.values())
+        return torch.cat([logits[..., :shared_vocab_size] for logits in logits_list if logits is not None], dim=0)
 
     def training_step(self, micro_batch):
         student_input_ids = micro_batch["stu_input_ids"]
