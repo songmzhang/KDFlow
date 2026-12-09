@@ -57,12 +57,13 @@ class SimpleCrossTokenizerKD:
         tea_eos = self.teacher_tokenizer.eos_token
         stu_eos = self.student_tokenizer.eos_token
 
-        tea_seq = [token.replace('▁', '').replace('Ġ', '') for token in tea_seq]
-        stu_seq = [token.replace('▁', '').replace('Ġ', '') for token in stu_seq]
+        tea_positions = [pos for pos, token in enumerate(tea_seq) if token is not None]
+        stu_positions = [pos for pos, token in enumerate(stu_seq) if token is not None]
+        tea_seq = [tea_seq[pos].replace('▁', '').replace('Ġ', '') for pos in tea_positions]
+        stu_seq = [stu_seq[pos].replace('▁', '').replace('Ġ', '') for pos in stu_positions]
 
         if tea_seq == stu_seq:
-            indices = list(range(len(tea_seq)))
-            return indices, indices
+            return tea_positions, stu_positions
 
         while i < len(tea_seq) and j < len(stu_seq):
             is_eos_match = (tea_seq[i] == tea_eos and stu_seq[j] == stu_eos)
@@ -72,8 +73,8 @@ class SimpleCrossTokenizerKD:
                 common_text = tea_seq[i]
                 history_tea_seq += common_text
                 history_stu_seq += common_text
-                t2s_align.append(i)
-                s2t_align.append(j)
+                t2s_align.append(tea_positions[i])
+                s2t_align.append(stu_positions[j])
                 i += 1
                 j += 1
             elif len(history_tea_seq) > len(history_stu_seq):
@@ -128,7 +129,7 @@ class SimpleCrossTokenizerKD:
         aligned_teacher_hiddens = teacher_hiddens[teacher_aligned_idx]
         
         # Non-chunked case can be regarded as a special case of chunked loss (i.e., chunk_size = seq_len)
-        chunk_size = self.args.train.chunked_loss_size or aligned_student_hiddens.shape[0]
+        chunk_size = self.args.train.chunked_loss_size or max(len(student_aligned_idx), 1)
 
         student_overlap_ids = self.student_overlap_token_ids
         teacher_overlap_ids = self.teacher_overlap_token_ids
@@ -141,13 +142,18 @@ class SimpleCrossTokenizerKD:
         def teacher_logits_fn(start, end):
             return teacher_lm_head(aligned_teacher_hiddens[start:end])[:, teacher_overlap_ids]
 
-        kd_loss, metric_stats = chunked_loss(
-            aligned_student_hiddens, student_lm_head, self.loss_fn,
-            student_logits_fn=student_logits_fn,
-            teacher_logits_fn=teacher_logits_fn,
-            chunk_size=chunk_size, reduction="sum",
-            metric_fns=self.metric_fns, return_metrics=True,
-        )
+        if student_aligned_idx:
+            kd_loss, metric_stats = chunked_loss(
+                aligned_student_hiddens, student_lm_head, self.loss_fn,
+                student_logits_fn=student_logits_fn,
+                teacher_logits_fn=teacher_logits_fn,
+                chunk_size=chunk_size, reduction="sum",
+                metric_fns=self.metric_fns, return_metrics=True,
+            )
+        else:
+            # Keep the empty loss connected to the student for backward.
+            kd_loss = student_lm_head(aligned_student_hiddens, skip=False).sum()
+            metric_stats = {"distill/student_entropy": (0, 0)} if self.metric_fns else {}
         kd_loss = kd_loss / avg_token_num
 
         loss_info = {
