@@ -6,6 +6,7 @@ import ray
 import numpy as np
 from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+from transformers import AutoConfig
 
 from kdflow.ray.train.teacher_actor import TeacherRayActor
 from kdflow.utils.logging_utils import init_logger
@@ -62,6 +63,13 @@ class TeacherActorGroup:
         self.pp_size = strategy.args.kd.teacher_pp_size
         self.num_gpus_per_node = num_gpus_per_node
         self.teacher_name_or_path = teacher_name_or_path or strategy.args.model.teacher_name_or_path
+        self.image_merge_size = None
+        if strategy.args.data.image_key:
+            student_config = AutoConfig.from_pretrained(
+                strategy.args.model.student_name_or_path, trust_remote_code=True,
+            )
+            vision_config = getattr(student_config, "vision_config", None)
+            self.image_merge_size = getattr(vision_config, "spatial_merge_size", None)
         logger.info(f"[TeacherActorGroup] Start to initialize the teacher from {self.teacher_name_or_path}...")
         
         # Parse PG info (same pattern as RolloutActorGroup)
@@ -216,6 +224,20 @@ class TeacherActorGroup:
         )
         return f"{self._format_host(ip)}:{port}"
 
+    def _estimated_prefill_tokens(self, micro_batch):
+        tokens = micro_batch["tea_attn_mask"].sum().item()
+        if self.image_merge_size is None:
+            return tokens
+
+        # The teacher tokenizer counts one placeholder per image. Estimate its
+        # expansion using the student's already-computed patch grids.
+        for inputs in micro_batch.get("stu_multi_modal_inputs") or []:
+            if inputs and inputs.get("image_grid_thw") is not None:
+                grid = inputs["image_grid_thw"]
+                image_tokens = grid.prod(-1) // self.image_merge_size**2
+                tokens += (image_tokens - 1).sum().item()
+        return tokens
+
     def forward(self, global_batch):
         """
         Perform forward pass (prefilling) on all teacher actors in parallel.
@@ -232,24 +254,16 @@ class TeacherActorGroup:
         ]
         all_data_ref = ray.put(teacher_inputs)
         
-        # === Token-based load balancing ===
-        # Calculate token count for each micro-batch (sum of non-padding tokens)
-        batch_token_counts = []
-        for mb in global_batch:
-            # attn_mask indicates non-padding positions
-            token_count = mb["tea_attn_mask"].sum().item()
-            batch_token_counts.append(token_count)
-        
         # Assign batches to actors using greedy algorithm: 
         # Always assign next batch to the actor with fewest tokens
         actor_assignments = [[] for _ in range(self.dp_size)]  # batch indices for each actor
         actor_tokens = [0] * self.dp_size  # running token count for each actor
         
-        for batch_idx, token_count in enumerate(batch_token_counts):
+        for batch_idx, mb in enumerate(global_batch):
             # Find actor with minimum tokens so far
             min_actor = min(range(self.dp_size), key=lambda x: actor_tokens[x])
             actor_assignments[min_actor].append(batch_idx)
-            actor_tokens[min_actor] += token_count
+            actor_tokens[min_actor] += self._estimated_prefill_tokens(mb)
         
         futures = []
         for i, actor in enumerate(self.teacher_engines):
