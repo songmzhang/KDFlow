@@ -221,7 +221,16 @@ class TeacherActorGroup:
         Perform forward pass (prefilling) on all teacher actors in parallel.
         Uses token-based load balancing to distribute batches evenly across actors.
         """
-        all_data_ref = ray.put(global_batch)
+        teacher_inputs = [
+            {
+                "tea_input_ids": mb["tea_input_ids"],
+                "tea_attn_mask": mb["tea_attn_mask"],
+                "tea_loss_mask": mb["tea_loss_mask"],
+                "images": mb.get("images"),
+            }
+            for mb in global_batch
+        ]
+        all_data_ref = ray.put(teacher_inputs)
         
         # === Token-based load balancing ===
         # Calculate token count for each micro-batch (sum of non-padding tokens)
@@ -267,15 +276,12 @@ class TeacherActorGroup:
                 idx = future_to_idx[ref]
                 raw_results[idx] = ray.get(ref)
         
-        # Flatten results (extract (batch_idx, batch) tuples from all actors)
-        # Each actor returns (results_with_indices, timestamp) where results_with_indices is [(batch_idx, batch), ...]
-        indexed_results = list(chain.from_iterable(r for r in raw_results))
-        
-        # Sort by original batch index to restore the original order
+        indexed_results = list(chain.from_iterable(raw_results))
         indexed_results.sort(key=lambda x: x[0])
-        results = [batch for _, batch in indexed_results]
-        
-        return results
+        return [
+            {**global_batch[index], "teacher_hiddens": hidden_ref}
+            for index, hidden_ref in indexed_results
+        ]
     
     def sleep(self, tags=None):
         """Release GPU memory on all teacher engines."""

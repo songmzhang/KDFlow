@@ -121,7 +121,7 @@ class TeacherRayActor:
             batch_indices: List of batch indices this actor should process
         
         Returns:
-            List of (batch_idx, micro-batch with teacher_hiddens) tuples and return timestamp
+            List of (original batch index, teacher hidden-state reference) tuples.
         """
         if not batch_indices:
             return []
@@ -164,13 +164,12 @@ class TeacherRayActor:
         
         # Process in micro-batch groups with vectorized operations
         sample_idx = 0
-        results_with_indices = []  # List of (original_batch_idx, batch_with_hiddens)
+        results_with_indices = []
         for mb_idx, original_batch_idx in enumerate(batch_indices):
             mbsz = batches[mb_idx]["tea_input_ids"].shape[0]
             mb_hidden_np = hidden_states_list[sample_idx: sample_idx + mbsz]
             mb_hidden_np = np.concatenate(mb_hidden_np, axis=0)
-            batches[mb_idx]["teacher_hiddens"] = ray.put(mb_hidden_np)
-            results_with_indices.append((original_batch_idx, batches[mb_idx]))
+            results_with_indices.append((original_batch_idx, ray.put(mb_hidden_np)))
             sample_idx += mbsz
         
         return results_with_indices
