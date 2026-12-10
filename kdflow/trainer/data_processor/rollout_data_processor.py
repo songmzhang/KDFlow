@@ -9,6 +9,19 @@ from kdflow.utils.multimodal_utils import load_rgb_image
 from kdflow.utils.utils import zero_pad_sequences
 
 
+def init_prompt_worker(model_path, need_processor):
+    global _prompt_processor
+    torch.set_num_threads(1)
+    _prompt_processor = get_tokenizer_or_processor(model_path, need_processor=need_processor)
+
+
+def prepare_prompt(prompt, images):
+    inputs = {"text": prompt}
+    if images:
+        inputs["images"] = [load_rgb_image(image) for image in images]
+    return dict(_prompt_processor(**inputs, return_tensors="pt", add_special_tokens=False))
+
+
 class RolloutDataProcessor:
     """Convert raw rollout outputs into training micro-batches."""
 
@@ -33,36 +46,11 @@ class RolloutDataProcessor:
                 need_processor=self.image_key is not None,
             )
 
-    def process(
-        self,
-        stu_prompts: List[str],
-        tea_prompts: List[str],
-        outputs: List[Dict[str, Any]],
-        labels: List[Any],
-        sampling_params: Dict[str, Any],
-        global_step: int,
-        mode: str,
-        images: Optional[List] = None,
-        teacher_routing_keys: Optional[List] = None,
-    ) -> tuple[List[dict], Dict[str, float]]:
-        """Save, tokenize and collate raw rollout outputs."""
-        self._save_rollout_data(stu_prompts, outputs, labels, global_step, mode)
-
-        sample_list = [
-            self._build_rollout_sample(
-                stu_prompt=stu_prompts[index],
-                tea_prompt=tea_prompts[index],
-                output=output,
-                label=labels[index],
-                images=images[index] if images and images[index] else None,
-                teacher_routing_key=(
-                    teacher_routing_keys[index]
-                    if teacher_routing_keys and teacher_routing_keys[index]
-                    else None
-                ),
-            )
-            for index, output in enumerate(outputs)
-        ]
+    def collate(self, sample_list, outputs, sampling_params, global_step, mode):
+        self._save_rollout_data(
+            [sample["stu_prompts"][0] for sample in sample_list], outputs,
+            [sample["labels"][0] for sample in sample_list], global_step, mode,
+        )
         rollout_metrics = self._compute_rollout_metrics(sample_list, sampling_params, mode)
 
         if mode == "train" and self.args.rollout.print_rollout_sample:
@@ -151,19 +139,16 @@ class RolloutDataProcessor:
         response: str,
         processor,
         prefix: str,
-        images=None,
+        prompt_tokens=None,
         response_ids: Optional[List[int]] = None,
         append_eos: bool = False,
     ) -> Dict[str, Any]:
         """Tokenize prompt and response for a single sample."""
         tokenizer = getattr(processor, "tokenizer", processor)
         if response_ids is not None:
-            model_input = {"text": prompt}
-            if images:
-                model_input["images"] = images
-            tokens = processor(
-                **model_input, return_tensors="pt", add_special_tokens=False
-            )
+            tokens = prompt_tokens
+            if tokens is None:
+                tokens = processor(text=prompt, return_tensors="pt", add_special_tokens=False)
             prompt_length = tokens["input_ids"].shape[1]
             response_input_ids = tokens["input_ids"].new_tensor(response_ids)
             input_ids = torch.cat(
@@ -181,11 +166,8 @@ class RolloutDataProcessor:
                 response, return_tensors="pt", add_special_tokens=False
             )
             response_length = response_tokens["input_ids"].shape[1]
-            model_input = {"text": prompt + response}
-            if images:
-                model_input["images"] = images
             tokens = processor(
-                **model_input, return_tensors="pt", add_special_tokens=False
+                text=prompt + response, return_tensors="pt", add_special_tokens=False
             )
             prompt_length = tokens["input_ids"].shape[1] - response_length
             input_ids = tokens["input_ids"][0]
@@ -230,12 +212,13 @@ class RolloutDataProcessor:
             return self.teacher_processors["default"]
         return self.student_processor
 
-    def _build_rollout_sample(
+    def finish_sample(
         self,
         stu_prompt: str,
         tea_prompt: str,
         output: Dict[str, Any],
         label: Any,
+        prompt_tokens,
         images=None,
         teacher_routing_key=None,
     ) -> Dict[str, Any]:
@@ -252,14 +235,12 @@ class RolloutDataProcessor:
             bool(response_ids) and response_ids[-1] == student_tokenizer.eos_token_id
         )
 
-        loaded_images = [load_rgb_image(image) for image in images or []]
-
         stu_tokens = self._tokenize_sample(
             stu_prompt,
             response_text,
             self.student_processor,
             "stu",
-            images=loaded_images,
+            prompt_tokens=prompt_tokens,
             response_ids=response_ids,
         )
         stu_loss_mask = stu_tokens["stu_loss_mask"].bool()

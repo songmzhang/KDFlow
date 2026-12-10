@@ -111,6 +111,7 @@ def train(args):
         ray.get(student_model.async_save_model(args.ckpt.save_path))
         strategy.log("Training completed.")
     finally:
+        trainer.rollout_manager.close()
         teacher_model.shutdown()
         rollout_group.shutdown()
 

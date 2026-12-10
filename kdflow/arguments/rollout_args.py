@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from typing import Optional
 
 
 @dataclass
@@ -17,6 +16,10 @@ class RolloutArguments:
     rollout_engine_concurrency: int = field(
         default=512,
         metadata={"help": "Maximum concurrent requests per rollout engine."}
+    )
+    rollout_prompt_workers: int = field(
+        default=8,
+        metadata={"help": "CPU processes preparing student prompts during rollout."},
     )
     rollout_enable_sleep: bool = field(
         default=False,
