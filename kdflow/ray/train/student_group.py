@@ -13,6 +13,26 @@ from tqdm import tqdm
 from kdflow.ray.train.student_actor import StudentRayActor
 
 
+def _tensor_to_numpy(value):
+    if isinstance(value, torch.Tensor) and value.device.type == "cpu" and not value.requires_grad:
+        try:
+            return value.numpy()
+        except (TypeError, RuntimeError):
+            return value  # Some dtypes or tensor views cannot be exposed as NumPy arrays.
+    return value
+
+
+def _prepare_ray_batch(micro_batch):
+    payload = {key: _tensor_to_numpy(value) for key, value in micro_batch.items()}
+    visual_inputs = micro_batch.get("stu_multi_modal_inputs")
+    if visual_inputs:
+        payload["stu_multi_modal_inputs"] = [
+            {key: _tensor_to_numpy(value) for key, value in sample.items()} if sample is not None else None
+            for sample in visual_inputs
+        ]
+    return payload
+
+
 class StudentActorGroup:
     """
     A group of student actors
@@ -166,10 +186,7 @@ class StudentActorGroup:
             start_idx = chunk_idx * chunk_size
             end_idx = min((chunk_idx + 1) * chunk_size, total_length)
             # Convert Tensors to np.ndarray for Ray zero-copy deserialization
-            chunk = [
-                {k: v.numpy() if isinstance(v, torch.Tensor) else v for k, v in mb.items()}
-                for mb in data[start_idx:end_idx]
-            ]
+            chunk = [_prepare_ray_batch(mb) for mb in data[start_idx:end_idx]]
             chunk_ref = ray.put(chunk)
             for j in range(self.duplicate_actors):
                 actor_idx = chunk_idx * self.duplicate_actors + j

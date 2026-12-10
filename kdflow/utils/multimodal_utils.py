@@ -65,7 +65,7 @@ def extract_multi_modal_inputs(
 
     Args:
         multi_modal_inputs_list: an iterable of per-sample multi_modal_inputs
-            dicts (each dict maps field name -> tensor with leading dim
+            dicts (each dict maps field name -> tensor or NumPy array with leading dim
             corresponding to that sample's patches/tokens). ``None`` entries
             (e.g. text-only samples) are skipped.
 
@@ -81,5 +81,5 @@ def extract_multi_modal_inputs(
             continue
         for k, v in d.items():
             if v is not None:
-                collected.setdefault(k, []).append(v)
+                collected.setdefault(k, []).append(torch.as_tensor(v))
     return {k: torch.cat(vs, dim=0) for k, vs in collected.items()}
