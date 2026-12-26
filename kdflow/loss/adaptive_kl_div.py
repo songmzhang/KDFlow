@@ -32,7 +32,10 @@ def compute_adaptive_kl_div(
     fkl = (teacher_probs * (teacher_lprobs - student_lprobs)).sum(-1)
     rkl = (student_probs * (student_lprobs - teacher_lprobs)).sum(-1)
 
-    akl = (g_head / (g_head + g_tail)) * fkl + (g_tail / (g_head + g_tail)) * rkl
+    # After a teacher sync, matching distributions have no gap to normalize.
+    total_gap = g_head + g_tail
+    denominator = total_gap.masked_fill(total_gap == 0, 1.0)
+    akl = (g_head / denominator) * fkl + (g_tail / denominator) * rkl
     
     if reduction == "mean":
         akl = akl.mean()
